@@ -1,0 +1,13 @@
+# Exclude massive database backups
+*.dump
+*.sql
+
+# Exclude security credentials
+.env
+
+# Exclude python cache
+__pycache__/
+*.pyc
+
+# Exclude temporary backup logs
+*.log

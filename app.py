@@ -77,3 +77,7 @@ def calculate_road_distance(
 def health_check():
     """Simple API health check endpoint."""
     return {"status": "healthy", "service": "unified-rail-road-distance-calculator"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)

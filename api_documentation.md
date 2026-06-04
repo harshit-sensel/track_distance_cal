@@ -126,7 +126,65 @@ Returned when coordinates are outside the mathematically valid geographic ranges
 
 ---
 
+## Route Coordinates API Specification
+
+These endpoints calculate the route details and return only the sequential matching track segment IDs/names and a flat coordinates list of the traversed route in order from starting point to ending point.
+
+### 1. Railway Route Endpoint (`/api/v1/route/rail`)
+* **HTTP Method**: `GET`
+* **Path**: `/api/v1/route/rail`
+* **Query Parameters**: Same as the distance API (`lat1`, `lon1`, `lat2`, `lon2`, `radius`, `hops`).
+* **Success JSON Response (HTTP 200)**:
+  ```json
+  {
+    "status": "success",
+    "route": [
+      {
+        "osm_id": 230035296,
+        "name": "Rewari-Phulera Chord Line"
+      },
+      {
+        "osm_id": 230035295,
+        "name": "Rewari-Phulera Chord Line"
+      }
+      // ...
+    ],
+    "coordinates": [
+      {"lat": 27.737998, "lon": 75.776903},
+      {"lat": 27.738011, "lon": 75.776912},
+      {"lat": 27.741921, "lon": 75.779472}
+      // ...
+    ]
+  }
+  ```
+
+### 2. Road Route Endpoint (`/api/v1/route/road`)
+* **HTTP Method**: `GET`
+* **Path**: `/api/v1/route/road`
+* **Query Parameters**: Same as the distance API (`lat1`, `lon1`, `lat2`, `lon2`, `radius`, `hops`).
+* **Success JSON Response (HTTP 200)**:
+  ```json
+  {
+    "status": "success",
+    "route": [
+      {
+        "osm_id": 917656479,
+        "name": "Unnamed Road"
+      }
+    ],
+    "coordinates": [
+      {"lat": 26.2372322, "lon": 75.8482398},
+      {"lat": 26.2371882, "lon": 75.8484546},
+      {"lat": 26.2371567, "lon": 75.8485592}
+      // ...
+    ]
+  }
+  ```
+
+---
+
 ## Curl Integration Sample
 ```bash
 curl -X GET "http://localhost:8000/api/v1/distance?lat1=27.73813&lon1=75.77665&lat2=28.61255&lon2=77.11452"
+curl -X GET "http://localhost:8000/api/v1/route/rail?lat1=27.73813&lon1=75.77665&lat2=28.61255&lon2=77.11452"
 ```

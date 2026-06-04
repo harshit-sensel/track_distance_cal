@@ -321,6 +321,319 @@ def calculate_multi_segment_distance(cursor, path, pos_start, pos_end):
     
     return total_dist
 
+def get_road_segment_info(cursor, osm_id, f1=0.0, f2=1.0):
+    """Retrieves the metadata and GeoJSON representation of a road segment substring."""
+    query = """
+    SELECT 
+        name,
+        highway,
+        oneway,
+        ST_AsGeoJSON(
+            ST_Transform(
+                ST_LineSubstring(way, LEAST(%s, %s), GREATEST(%s, %s)),
+                4326
+            )
+        ) AS geom_json
+    FROM road_lines
+    WHERE osm_id = %s;
+    """
+    cursor.execute(query, (f1, f2, f1, f2, osm_id))
+    row = cursor.fetchone()
+    if row:
+        return {
+            "name": row['name'] if row['name'] else "Unnamed Road",
+            "highway": row['highway'],
+            "oneway": row['oneway'],
+            "geom_json": row['geom_json']
+        }
+    return None
+
+def extract_coordinates(geom_json):
+    """Parses GeoJSON geometry string and returns a list of [lon, lat] pairs."""
+    if not geom_json:
+        return []
+    try:
+        data = json.loads(geom_json)
+        geom_type = data.get("type")
+        coords = data.get("coordinates", [])
+        if geom_type == "Point":
+            return [coords]
+        elif geom_type == "LineString":
+            return coords
+        elif geom_type == "MultiLineString":
+            flat = []
+            for line in coords:
+                flat.extend(line)
+            return flat
+    except Exception:
+        pass
+    return []
+
+def orient_and_align_coordinates(segments_coords, pos_start, pos_end):
+    """
+    Orients sequential segment coordinate lists so they connect start-to-end continuously.
+    Each coordinates list is a list of [lon, lat] pairs.
+    """
+    if not segments_coords:
+        return [], []
+        
+    def dist_sq(p1, p2):
+        return (p1[0] - p2[0])**2 + (p1[1] - p2[1])**2
+
+    # Make a copy of segment coordinate lists to avoid modifying in-place unexpectedly
+    coords_list = [list(c) for c in segments_coords if c]
+    
+    n = len(coords_list)
+    if n == 0:
+        return [], []
+        
+    if n == 1:
+        # Single segment: check if start fraction is greater than end fraction
+        if pos_start > pos_end:
+            coords_list[0].reverse()
+    else:
+        # Multi-segment: orient the first segment relative to the second segment
+        # Find connection point of coords_list[0] to coords_list[1]
+        c0_start = coords_list[0][0]
+        c0_end = coords_list[0][-1]
+        c1_start = coords_list[1][0]
+        c1_end = coords_list[1][-1]
+        
+        d_start_to_next = min(dist_sq(c0_start, c1_start), dist_sq(c0_start, c1_end))
+        d_end_to_next = min(dist_sq(c0_end, c1_start), dist_sq(c0_end, c1_end))
+        
+        if d_start_to_next < d_end_to_next:
+            # First segment's start point connects to next segment.
+            # Reverse first segment so it ends at the connection point.
+            coords_list[0].reverse()
+            
+        # Orient subsequent segments relative to the oriented previous segment's end point
+        for i in range(1, n):
+            prev_end = coords_list[i-1][-1]
+            c_start = coords_list[i][0]
+            c_end = coords_list[i][-1]
+            
+            d_start = dist_sq(c_start, prev_end)
+            d_end = dist_sq(c_end, prev_end)
+            
+            if d_end < d_start:
+                # End point of coords_i connects to previous segment's end point.
+                # Reverse coords_i so its start point connects instead.
+                coords_list[i].reverse()
+
+    # Deduplicate consecutive coordinates
+    flat_coordinates = []
+    for seg in coords_list:
+        for pt in seg:
+            if not flat_coordinates or dist_sq(flat_coordinates[-1], pt) > 1e-10:
+                flat_coordinates.append(pt)
+
+    # Format to list of {"lat": lat, "lon": lon}
+    route_coords = [{"lat": pt[1], "lon": pt[0]} for pt in flat_coordinates]
+    
+    # Return both segment-wise coordinates and combined route coordinates
+    segment_wise_coords = []
+    for seg in coords_list:
+        segment_wise_coords.append([{"lat": pt[1], "lon": pt[0]} for pt in seg])
+        
+    return segment_wise_coords, route_coords
+
+def get_road_route_geometry(cursor, path, pos_start, pos_end):
+    """
+    Retrieves and aligns coordinates for a list of connected OSM road segments.
+    """
+    if not path:
+        return [], []
+        
+    segments_coords = []
+    segments_names = []
+    segments_highways = []
+    segments_oneways = []
+    
+    if len(path) == 1:
+        seg_info = get_road_segment_info(cursor, path[0], pos_start, pos_end)
+        if seg_info:
+            coords = extract_coordinates(seg_info["geom_json"])
+            segments_coords.append(coords)
+            segments_names.append(seg_info["name"])
+            segments_highways.append(seg_info["highway"])
+            segments_oneways.append(seg_info["oneway"])
+    else:
+        # 1. Start segment
+        cursor.execute("""
+            SELECT ST_LineLocatePoint(a.way, ST_ClosestPoint(a.way, b.way)) AS fraction
+            FROM road_lines a, road_lines b
+            WHERE a.osm_id = %s AND b.osm_id = %s;
+        """, (path[0], path[1]))
+        row = cursor.fetchone()
+        f_conn_start = float(row['fraction']) if row else pos_start
+        seg_info = get_road_segment_info(cursor, path[0], pos_start, f_conn_start)
+        if seg_info:
+            coords = extract_coordinates(seg_info["geom_json"])
+            segments_coords.append(coords)
+            segments_names.append(seg_info["name"])
+            segments_highways.append(seg_info["highway"])
+            segments_oneways.append(seg_info["oneway"])
+        else:
+            segments_coords.append([])
+            segments_names.append("Unnamed Road")
+            segments_highways.append(None)
+            segments_oneways.append(None)
+            
+        # 2. Intermediate full segments
+        for i in range(1, len(path) - 1):
+            seg_info = get_road_segment_info(cursor, path[i], 0.0, 1.0)
+            if seg_info:
+                coords = extract_coordinates(seg_info["geom_json"])
+                segments_coords.append(coords)
+                segments_names.append(seg_info["name"])
+                segments_highways.append(seg_info["highway"])
+                segments_oneways.append(seg_info["oneway"])
+            else:
+                segments_coords.append([])
+                segments_names.append("Unnamed Road")
+                segments_highways.append(None)
+                segments_oneways.append(None)
+                
+        # 3. End segment
+        cursor.execute("""
+            SELECT ST_LineLocatePoint(a.way, ST_ClosestPoint(a.way, b.way)) AS fraction
+            FROM road_lines a, road_lines b
+            WHERE a.osm_id = %s AND b.osm_id = %s;
+        """, (path[-1], path[-2]))
+        row = cursor.fetchone()
+        f_conn_end = float(row['fraction']) if row else pos_end
+        seg_info = get_road_segment_info(cursor, path[-1], f_conn_end, pos_end)
+        if seg_info:
+            coords = extract_coordinates(seg_info["geom_json"])
+            segments_coords.append(coords)
+            segments_names.append(seg_info["name"])
+            segments_highways.append(seg_info["highway"])
+            segments_oneways.append(seg_info["oneway"])
+        else:
+            segments_coords.append([])
+            segments_names.append("Unnamed Road")
+            segments_highways.append(None)
+            segments_oneways.append(None)
+            
+    # Orient and align the coordinates
+    segment_wise_coords, route_coords = orient_and_align_coordinates(segments_coords, pos_start, pos_end)
+    
+    # Construct segment details list
+    segments_details = []
+    for i, osm_id in enumerate(path):
+        segments_details.append({
+            "osm_id": osm_id,
+            "name": segments_names[i] if i < len(segments_names) else "Unnamed Road"
+        })
+        
+    return segments_details, route_coords
+
+def get_road_route(lat1, lon1, lat2, lon2, search_radius=None, max_hops=None):
+    """
+    Calculates the road route details including coordinates and OSM IDs.
+    """
+    if search_radius is None:
+        search_radius = SNAP_SEARCH_RADIUS
+    if max_hops is None:
+        max_hops = MAX_ROUTING_HOPS
+        
+    conn = None
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        # Calculate straight-line distance
+        straight_line_meters = calculate_geodesic_distance(cursor, lat1, lon1, lat2, lon2)
+        
+        # 1. Snap coordinates to closest road segments
+        snap_start = snap_gps_to_road(cursor, lat1, lon1, search_radius)
+        snap_end = snap_gps_to_road(cursor, lat2, lon2, search_radius)
+        
+        if not snap_start or not snap_end:
+            missing = []
+            if not snap_start: missing.append("start")
+            if not snap_end: missing.append("end")
+            return {
+                "status": "error",
+                "error_code": "NO_NEARBY_ROAD",
+                "message": f"Could not find a road segment within {search_radius}m of the {', '.join(missing)} point.",
+                "straight_line_distance_meters": straight_line_meters
+            }
+            
+        # 2. Compute travel direction vector (bearing) of the vehicle
+        vehicle_bearing = calculate_bearing(cursor, lat1, lon1, lat2, lon2)
+        
+        # 3. Check for one-way street violations
+        oneway_violation_start = check_oneway_violation(cursor, snap_start['osm_id'], snap_start['oneway'], vehicle_bearing)
+        oneway_violation_end = check_oneway_violation(cursor, snap_end['osm_id'], snap_end['oneway'], vehicle_bearing)
+        oneway_violation = oneway_violation_start or oneway_violation_end
+        
+        # 4. Determine segment snapping position fractions (0.0 to 1.0)
+        pos_start = get_line_fraction(cursor, snap_start['osm_id'], snap_start['snapped_lat'], snap_start['snapped_lon'])
+        pos_end = get_line_fraction(cursor, snap_end['osm_id'], snap_end['snapped_lat'], snap_end['snapped_lon'])
+        
+        # 5. Route along the contiguous road network
+        path = find_road_route(cursor, snap_start['osm_id'], snap_end['osm_id'], max_hops)
+        
+        if not path:
+            # Different disconnected road networks
+            return {
+                "status": "warning",
+                "error_code": "DISCONNECTED_ROADS",
+                "message": f"GPS points snapped to disconnected road segments (Start OSM: {snap_start['osm_id']}, End OSM: {snap_end['osm_id']}). No topological path found within {max_hops} hops.",
+                "straight_line_distance_meters": straight_line_meters,
+                "oneway_violation": oneway_violation,
+                "snap_details": {
+                    "start": {
+                        "raw": {"lat": lat1, "lon": lon1},
+                        "snapped": {"lat": snap_start['snapped_lat'], "lon": snap_start['snapped_lon']},
+                        "osm_id": snap_start['osm_id'],
+                        "name": snap_start['name'],
+                        "highway": snap_start['highway'],
+                        "oneway": snap_start['oneway'],
+                        "snap_distance_meters": snap_start['distance_meters']
+                    },
+                    "end": {
+                        "raw": {"lat": lat2, "lon": lon2},
+                        "snapped": {"lat": snap_end['snapped_lat'], "lon": snap_end['snapped_lon']},
+                        "osm_id": snap_end['osm_id'],
+                        "name": snap_end['name'],
+                        "highway": snap_end['highway'],
+                        "oneway": snap_end['oneway'],
+                        "snap_distance_meters": snap_end['distance_meters']
+                    }
+                }
+            }
+            
+        # Contiguous route found
+        road_distance_meters = calculate_multi_segment_distance(cursor, path, pos_start, pos_end)
+        
+        # Fetch the geometry coordinates for the route
+        segments_details, route_coords = get_road_route_geometry(cursor, path, pos_start, pos_end)
+        
+        return {
+            "status": "success",
+            "route": segments_details,
+            "coordinates": route_coords
+        }
+        
+    except psycopg2.OperationalError as db_err:
+        return {
+            "status": "error",
+            "error_code": "DATABASE_CONNECTION_ERROR",
+            "message": f"Database connection failed: {str(db_err)}"
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error_code": "UNEXPECTED_ERROR",
+            "message": f"An unexpected error occurred: {str(e)}"
+        }
+    finally:
+        if conn:
+            conn.close()
+
 # -----------------------------------------------------------------------------
 # Reusable Backend Function API
 # -----------------------------------------------------------------------------

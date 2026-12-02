@@ -883,25 +883,40 @@ def _solve_railway_trip(cursor, coords, search_radius, max_hops):
             next_cost, next_back = _evaluate_leg(adj_fallback)
 
         if not next_cost:
-            # Strict warning on disconnected leg
             u_best_idx = min(dp_cost[i], key=dp_cost[i].get)
-            snap_start_info = _format_snap_point(coords[i][0], coords[i][1], prev_cands[u_best_idx])
-            snap_end_info = _format_snap_point(coords[i + 1][0], coords[i + 1][1], next_cands[0])
-            return None, {
-                "status": "warning",
-                "error_code": "DISCONNECTED_RAILWAYS",
-                "message": (
-                    f"GPS points at leg {i} ({i} -> {i + 1}) snapped to disconnected railway segments "
-                    f"(Start OSM: {snap_start_info['osm_id']}, End OSM: {snap_end_info['osm_id']}). "
-                    f"No topological path found within {max_hops} hops."
-                ),
-                "failed_leg_index": i,
-                "straight_line_distance_meters": total_straight,
-                "snap_details": {
-                    "start": snap_start_info,
-                    "end": snap_end_info
+            if not allow_off_rail_skip:
+                # Strict warning on 2-point disconnected leg
+                snap_start_info = _format_snap_point(coords[i][0], coords[i][1], prev_cands[u_best_idx])
+                snap_end_info = _format_snap_point(coords[i + 1][0], coords[i + 1][1], next_cands[0])
+                return None, {
+                    "status": "warning",
+                    "error_code": "DISCONNECTED_RAILWAYS",
+                    "message": (
+                        f"GPS points at leg {i} ({i} -> {i + 1}) snapped to disconnected railway segments "
+                        f"(Start OSM: {snap_start_info['osm_id']}, End OSM: {snap_end_info['osm_id']}). "
+                        f"No topological path found within {max_hops} hops."
+                    ),
+                    "failed_leg_index": i,
+                    "straight_line_distance_meters": total_straight,
+                    "snap_details": {
+                        "start": snap_start_info,
+                        "end": snap_end_info
+                    }
                 }
-            }
+
+            # Multi-point trip: fall back to straight line between snapped points for this leg
+            u_best_cost = dp_cost[i][u_best_idx]
+            u_cand = prev_cands[u_best_idx]
+            for v_idx, v_cand in enumerate(next_cands):
+                straight_leg_dist = calculate_geodesic_distance(
+                    cursor,
+                    u_cand['snapped_lat'],
+                    u_cand['snapped_lon'],
+                    v_cand['snapped_lat'],
+                    v_cand['snapped_lon']
+                )
+                next_cost[v_idx] = u_best_cost + straight_leg_dist + _candidate_penalty(v_cand)
+                next_back[v_idx] = (u_best_idx, None, straight_leg_dist)
 
         dp_cost.append(next_cost)
         backptr.append(next_back)
@@ -1001,12 +1016,18 @@ def get_railway_route(points, search_radius=None, max_hops=None):
         else:
             all_coordinates = []
             for i, path in enumerate(leg_paths):
-                _, leg_coords = get_railway_route_geometry(
-                    cursor,
-                    path,
-                    chosen_cands[i]["fraction"],
-                    chosen_cands[i + 1]["fraction"]
-                )
+                if path is None:
+                    leg_coords = [
+                        {"lat": chosen_cands[i]["snapped_lat"], "lon": chosen_cands[i]["snapped_lon"]},
+                        {"lat": chosen_cands[i + 1]["snapped_lat"], "lon": chosen_cands[i + 1]["snapped_lon"]},
+                    ]
+                else:
+                    _, leg_coords = get_railway_route_geometry(
+                        cursor,
+                        path,
+                        chosen_cands[i]["fraction"],
+                        chosen_cands[i + 1]["fraction"]
+                    )
                 for pt in leg_coords:
                     if not all_coordinates or (
                         (all_coordinates[-1]["lat"] - pt["lat"]) ** 2
@@ -1040,6 +1061,8 @@ def get_railway_distance(points, search_radius=None, max_hops=None):
         else:
             combined_osm_ids = []
             for path in leg_paths:
+                if not path:
+                    continue
                 for oid in path:
                     if not combined_osm_ids or combined_osm_ids[-1] != oid:
                         combined_osm_ids.append(oid)

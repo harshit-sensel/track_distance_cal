@@ -1,190 +1,304 @@
-# Developer API Reference: Railway Distance Calculation Service
+# API Documentation: Indian Railway & Road Distance Calculator
 
-This document provides a clean, concise API reference for integration. It documents the HTTP request format, parameter definitions, and all possible JSON response states (Success, Warning, and Error).
-
----
-
-## Endpoint Specification
-
-* **HTTP Method**: `GET`
-* **Path**: `/api/v1/distance`
-* **Content-Type**: `application/json`
+This document provides the complete REST API reference for the **Unified Indian Rail & Road Map-Matching API** (`v2.0.0`), powered by PostGIS spatial matching and topological routing.
 
 ---
 
-## Query Parameters
+## 1. Railway Distance API
 
-| Parameter | Type | Required | Description | Example |
-| :--- | :---: | :---: | :--- | :--- |
-| **`lat1`** | `float` | **Yes** | Latitude of starting GPS point | `27.73813` |
-| **`lon1`** | `float` | **Yes** | Longitude of starting GPS point | `75.77665` |
-| **`lat2`** | `float` | **Yes** | Latitude of ending GPS point | `28.61255` |
-| **`lon2`** | `float` | **Yes** | Longitude of ending GPS point | `77.11452` |
-| **`radius`** | `float` | No | Overrides search snapping radius in meters (defaults to env) | `3000` |
-| **`hops`** | `int` | No | Overrides maximum routing segments limit (defaults to env) | `150` |
+Calculates the exact continuous railway track distance in meters across **2 or more ordered GPS coordinates**. Internally applies a stationary anchor filter (`1000 m`), multi-candidate track snapping (`1000 m` search radius, `25 m` parallel-track margin, auto-skipping off-rail spikes on `> 2`-point trips), Viterbi global map-matching with bounded Dijkstra routing, flyover layer-crossing protection, and exact segment slicing.
 
----
+### Endpoint
+`POST http://railapi.sensel.in/api/v1/distance/rail`
 
-## HTTP Responses & JSON Outputs
+### Headers
+- `Content-Type: application/json`
 
-### 1. Success Response (HTTP 200)
-Returned when a contiguous railway route is successfully found between the snapped GPS coordinates.
+### Request Body (`RailTripRequest`)
 
-* **Sample Request**:
-  `GET http://<your-server-ip>:8000/api/v1/distance?lat1=27.73813&lon1=75.77665&lat2=28.61255&lon2=77.11452`
-  
-* **JSON Response**:
-  ```json
-  {
-    "status": "success",
-    "track_distance_meters": 174059.53,
-    "straight_line_distance_meters": 163251.32,
-    "route_segments_count": 48,
-    "route_osm_ids": [
-      230035296,
-      230035295,
-      1180744347,
-      77856037
-    ],
-    "snap_details": {
-      "start": {
-        "raw": {"lat": 27.73813, "lon": 75.77665},
-        "snapped": {"lat": 27.737998, "lon": 75.776903},
-        "osm_id": 230035296,
-        "snap_distance_meters": 28.91
-      },
-      "end": {
-        "raw": {"lat": 28.61255, "lon": 77.11452},
-        "snapped": {"lat": 28.612327, "lon": 77.114855},
-        "osm_id": 77856037,
-        "snap_distance_meters": 41.02
-      }
-    }
-  }
-  ```
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `points` | `array<RailPoint>` | Yes | Ordered array of **2 or more** GPS points (`min_length=2`). Each item requires `lat` (`float`, `-90..90`) and `lon` (`float`, `-180..180`). |
 
----
+### Sample Request (cURL)
 
-### 2. Warning Response (Disconnected Networks - HTTP 200)
-Returned when coordinates snap to valid railway tracks, but those tracks are geographically disconnected (e.g. separated by different states with no topological rail path). The system falls back to the geodesic straight-line distance.
-
-* **Sample Request**:
-  `GET http://<your-server-ip>:8000/api/v1/distance?lat1=12.9784&lon1=77.5946&lat2=28.6430&lon2=77.2223&radius=3000&hops=5`
-
-* **JSON Response**:
-  ```json
-  {
-    "status": "warning",
-    "error_code": "DISCONNECTED_RAILWAYS",
-    "message": "GPS points snapped to disconnected railway segments (Start OSM: 1195581190, End OSM: 818377319). No topological path found within 5 hops.",
-    "straight_line_distance_meters": 1734812.51,
-    "snap_details": {
-      "start": {
-        "raw": {"lat": 12.9784, "lon": 77.5946},
-        "snapped": {"lat": 12.992282, "lon": 77.600659},
-        "osm_id": 1195581190,
-        "snap_distance_meters": 1670.57
-      },
-      "end": {
-        "raw": {"lat": 28.6430, "lon": 77.2223},
-        "snapped": {"lat": 28.643792, "lon": 77.221841},
-        "osm_id": 818377319,
-        "snap_distance_meters": 95.86
-      }
-    }
-  }
-  ```
-
----
-
-### 3. Error Responses (HTTP 400)
-
-#### Case A: No Nearby Railway
-Returned when the GPS coordinates are located far from the railway grid (exceeding the search radius).
-
-* **JSON Response**:
-  ```json
-  {
-    "status": "error",
-    "error_code": "NO_NEARBY_RAILWAY",
-    "message": "Could not find a railway segment within 1000m of the start point.",
-    "straight_line_distance_meters": 12345.67
-  }
-  ```
-
-#### Case B: Invalid Coordinates
-Returned when coordinates are outside the mathematically valid geographic ranges (latitude `[-90, 90]` or longitude `[-180, 180]`).
-
-* **JSON Response**:
-  ```json
-  {
-    "status": "error",
-    "error_code": "INVALID_COORDINATES",
-    "message": "Invalid start coordinates: (100.0, 77.5946). Coordinates must be within [-90, 90] and [-180, 180]."
-  }
-  ```
-
----
-
-## Route Coordinates API Specification
-
-These endpoints calculate the route details and return only the sequential matching track segment IDs/names and a flat coordinates list of the traversed route in order from starting point to ending point.
-
-### 1. Railway Route Endpoint (`/api/v1/route/rail`)
-* **HTTP Method**: `GET`
-* **Path**: `/api/v1/route/rail`
-* **Query Parameters**: Same as the distance API (`lat1`, `lon1`, `lat2`, `lon2`, `radius`, `hops`).
-* **Success JSON Response (HTTP 200)**:
-  ```json
-  {
-    "status": "success",
-    "route": [
-      {
-        "osm_id": 230035296,
-        "name": "Rewari-Phulera Chord Line"
-      },
-      {
-        "osm_id": 230035295,
-        "name": "Rewari-Phulera Chord Line"
-      }
-      // ...
-    ],
-    "coordinates": [
-      {"lat": 27.737998, "lon": 75.776903},
-      {"lat": 27.738011, "lon": 75.776912},
-      {"lat": 27.741921, "lon": 75.779472}
-      // ...
-    ]
-  }
-  ```
-
-### 2. Road Route Endpoint (`/api/v1/route/road`)
-* **HTTP Method**: `GET`
-* **Path**: `/api/v1/route/road`
-* **Query Parameters**: Same as the distance API (`lat1`, `lon1`, `lat2`, `lon2`, `radius`, `hops`).
-* **Success JSON Response (HTTP 200)**:
-  ```json
-  {
-    "status": "success",
-    "route": [
-      {
-        "osm_id": 917656479,
-        "name": "Unnamed Road"
-      }
-    ],
-    "coordinates": [
-      {"lat": 26.2372322, "lon": 75.8482398},
-      {"lat": 26.2371882, "lon": 75.8484546},
-      {"lat": 26.2371567, "lon": 75.8485592}
-      // ...
-    ]
-  }
-  ```
-
----
-
-## Curl Integration Sample
 ```bash
-curl -X GET "http://localhost:8000/api/v1/distance?lat1=27.73813&lon1=75.77665&lat2=28.61255&lon2=77.11452"
-curl -X GET "http://localhost:8000/api/v1/route/rail?lat1=27.73813&lon1=75.77665&lat2=28.61255&lon2=77.11452"
+curl -X POST "http://railapi.sensel.in/api/v1/distance/rail" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "points": [
+      { "lat": 27.73813, "lon": 75.77665 },
+      { "lat": 28.61255, "lon": 77.11452 }
+    ]
+  }'
 ```
+
+### Sample Response (JSON)
+
+```json
+{
+  "status": "success",
+  "track_distance_meters": 171778.05484668873,
+  "straight_line_distance_meters": 163251.3246309,
+  "input_points_count": 2,
+  "points_count": 2,
+  "skipped_stationary_count": 0,
+  "skipped_off_rail_count": 0,
+  "skipped_off_rail_points": [],
+  "legs_count": 1,
+  "route_segments_count": 47,
+  "route_osm_ids": [
+    230035296,
+    230035295,
+    1180744347,
+    1180744348
+  ]
+}
+```
+
+### Output Parameters
+
+| Name | Description |
+| :--- | :--- |
+| `status` | Response status flag (`success`, `warning`, or `error`). Errors return HTTP `400` with `detail` containing `error_code` (`INVALID_COORDINATES`, `NO_NEARBY_RAILWAY`, `DATABASE_CONNECTION_ERROR`, `UNEXPECTED_ERROR`). Disconnected paths return `status: "warning"` with `error_code: "DISCONNECTED_RAILWAYS"`. |
+| `track_distance_meters` | Total sliced distance traveled along the matched railway track network in meters. |
+| `straight_line_distance_meters` | Sum of geodesic straight-line distances in meters across consecutive kept points. |
+| `input_points_count` | Total number of GPS points submitted in the request `points` array. |
+| `points_count` | Number of valid points kept and routed after stationary (`< 1000 m`) and off-rail (`> 1000 m`) filtering. |
+| `skipped_stationary_count` | Number of consecutive points skipped by the `1000 m` stationary anchor filter. |
+| `skipped_off_rail_count` | Number of points automatically skipped on multi-point trips (`> 2` input points) because no railway track existed within `1000 m`. |
+| `skipped_off_rail_points` | List of skipped off-rail points (`{"index": int, "lat": float, "lon": float}` using the 0-based input array index). |
+| `legs_count` | Number of routed legs between kept points (`points_count - 1`). |
+| `route_segments_count` | Total count of railway segments traversed along the matched route. |
+| `route_osm_ids` | Ordered array of OpenStreetMap railway segment IDs (`int`) forming the full path. |
+
+---
+
+## 2. Railway Route API
+
+Calculates the continuous railway route across **2 or more ordered GPS coordinates** and returns the point-filtering summary plus the chronological polyline coordinates for map rendering.
+
+### Endpoint
+`POST http://railapi.sensel.in/api/v1/route/rail`
+
+### Headers
+- `Content-Type: application/json`
+
+### Request Body (`RailTripRequest`)
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `points` | `array<RailPoint>` | Yes | Ordered array of **2 or more** GPS points (`min_length=2`). Each item requires `lat` (`float`) and `lon` (`float`). |
+
+### Sample Request (cURL)
+
+```bash
+curl -X POST "http://railapi.sensel.in/api/v1/route/rail" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "points": [
+      { "lat": 18.744537, "lon": 73.428730 },
+      { "lat": 18.758108, "lon": 73.383112 }
+    ]
+  }'
+```
+
+### Sample Response (JSON)
+
+```json
+{
+  "status": "success",
+  "input_points_count": 2,
+  "points_count": 2,
+  "skipped_stationary_count": 0,
+  "skipped_off_rail_count": 0,
+  "skipped_off_rail_points": [],
+  "coordinates": [
+    {
+      "lat": 18.7447627,
+      "lon": 73.4286915
+    },
+    {
+      "lat": 18.7447925,
+      "lon": 73.4284163
+    },
+    {
+      "lat": 18.758026624,
+      "lon": 73.383189237
+    }
+  ]
+}
+```
+
+### Output Parameters
+
+| Name | Description |
+| :--- | :--- |
+| `status` | Response status flag (`success`, `warning`, or `error`). HTTP `400` on `error`. |
+| `input_points_count` | Total number of GPS points submitted in the request `points` array. |
+| `points_count` | Number of valid points kept and routed after stationary (`< 1000 m`) and off-rail (`> 1000 m`) filtering. |
+| `skipped_stationary_count` | Number of consecutive points skipped by the `1000 m` stationary anchor filter. |
+| `skipped_off_rail_count` | Number of points automatically skipped on multi-point trips (`> 2` input points) because no railway track existed within `1000 m`. |
+| `skipped_off_rail_points` | List of skipped off-rail points (`{"index": int, "lat": float, "lon": float}` using the 0-based input array index). |
+| `coordinates` | Chronologically ordered array of `{"lat": float, "lon": float}` points tracing the continuous sliced railway route. |
+
+---
+
+## 3. Road Distance API
+
+Calculates the exact road network distance in meters between two GPS coordinates, using PostGIS road snapping, one-way detection, and bounded Dijkstra pathfinding.
+
+### Endpoint
+`GET http://railapi.sensel.in/api/v1/distance/road?lat1={lat1}&lon1={lon1}&lat2={lat2}&lon2={lon2}`
+
+### Query Parameters
+
+| Name | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `lat1` | `float` | Yes | Latitude of starting GPS coordinate. Example: `12.9716` |
+| `lon1` | `float` | Yes | Longitude of starting GPS coordinate. Example: `77.5946` |
+| `lat2` | `float` | Yes | Latitude of destination GPS coordinate. Example: `12.9352` |
+| `lon2` | `float` | Yes | Longitude of destination GPS coordinate. Example: `77.6245` |
+| `radius` | `float` | No | Optional snap search radius in meters (defaults to `.env` `SNAP_SEARCH_RADIUS`). |
+| `hops` | `int` | No | Optional max topological routing hops (defaults to `.env` `MAX_ROUTING_HOPS`). |
+
+### Sample Response (JSON)
+
+```json
+{
+  "status": "success",
+  "track_distance_meters": 7076.286479377518,
+  "straight_line_distance_meters": 5171.23574574,
+  "road_segments_count": 33,
+  "road_osm_ids": [
+    23029710,
+    45308260,
+    1302194007
+  ],
+  "oneway_violation": true,
+  "snap_details": {
+    "start": {
+      "raw": {
+        "lat": 12.9716,
+        "lon": 77.5946
+      },
+      "snapped": {
+        "lat": 12.971848199676257,
+        "lon": 77.59469739999999
+      },
+      "osm_id": 23029710,
+      "name": "Vittal Mallya Road",
+      "highway": "tertiary",
+      "oneway": "yes",
+      "snap_distance_meters": 29.42172044
+    },
+    "end": {
+      "raw": {
+        "lat": 12.9352,
+        "lon": 77.6245
+      },
+      "snapped": {
+        "lat": 12.935222407971487,
+        "lon": 77.62448084738938
+      },
+      "osm_id": 1302194007,
+      "name": "Mahayogi Vemana Road",
+      "highway": "primary",
+      "oneway": "yes",
+      "snap_distance_meters": 3.23493831
+    }
+  }
+}
+```
+
+### Output Parameters
+
+| Name | Description |
+| :--- | :--- |
+| `status` | Response status flag (`success`, `warning`, or `error`). Errors return HTTP `400`. |
+| `track_distance_meters` | Total distance traveled along the road network grid in meters. |
+| `straight_line_distance_meters` | Geodesic straight-line distance in meters between start and end coordinates. |
+| `road_segments_count` | Total count of distinct road segments included in the calculated route. |
+| `road_osm_ids` | Array of OpenStreetMap road segment IDs (`int`) forming the complete route path. |
+| `oneway_violation` | Boolean indicating whether start or end travel bearing opposes a tagged `oneway` road direction. |
+| `snap_details` | Object detailing `raw`, `snapped`, `osm_id`, `name`, `highway`, `oneway`, and `snap_distance_meters` for start and end points. |
+
+---
+
+## 4. Road Route API
+
+Retrieves ordered road segment details and continuous route polyline coordinates between two GPS coordinates.
+
+### Endpoint
+`GET http://railapi.sensel.in/api/v1/route/road?lat1={lat1}&lon1={lon1}&lat2={lat2}&lon2={lon2}`
+
+### Query Parameters
+
+| Name | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `lat1` | `float` | Yes | Latitude of starting GPS coordinate. |
+| `lon1` | `float` | Yes | Longitude of starting GPS coordinate. |
+| `lat2` | `float` | Yes | Latitude of destination GPS coordinate. |
+| `lon2` | `float` | Yes | Longitude of destination GPS coordinate. |
+| `radius` | `float` | No | Optional snap search radius in meters (defaults to `.env` `SNAP_SEARCH_RADIUS`). |
+| `hops` | `int` | No | Optional max topological routing hops (defaults to `.env` `MAX_ROUTING_HOPS`). |
+
+### Sample Response (JSON)
+
+```json
+{
+  "status": "success",
+  "route": [
+    {
+      "osm_id": 23029710,
+      "name": "Vittal Mallya Road"
+    }
+  ],
+  "coordinates": [
+    {
+      "lat": 12.9718482,
+      "lon": 77.5946974
+    },
+    {
+      "lat": 12.9352224,
+      "lon": 77.6244808
+    }
+  ]
+}
+```
+
+### Output Parameters
+
+| Name | Description |
+| :--- | :--- |
+| `status` | Response status flag (`success`, `warning`, or `error`). HTTP `400` on `error`. |
+| `route` | List of road segment objects containing `osm_id` (`int`) and road `name` (`string`). |
+| `coordinates` | Chronologically ordered array of `{"lat": float, "lon": float}` points mapping out the complete physical road route. |
+
+---
+
+## 5. Health Check API
+
+Verifies API service operational status and identity.
+
+### Endpoint
+`GET http://railapi.sensel.in/health`
+
+### Input Parameters
+*No input parameters required.*
+
+### Sample Response (JSON)
+
+```json
+{
+  "status": "healthy",
+  "service": "unified-rail-road-distance-calculator"
+}
+```
+
+### Output Parameters
+
+| Name | Description |
+| :--- | :--- |
+| `status` | Health state of the API service (`healthy`). |
+| `service` | Name identifier of the API service (`unified-rail-road-distance-calculator`). |
